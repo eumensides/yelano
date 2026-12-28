@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云剪切板</title>
+<style>
+:root{--bg:#eef2f3;--paper:#fff;--ink:#17252a;--line:#b9c9cc;--accent:#0b6e6e;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#10191c;--paper:#18252a;--ink:#e3eeef;--line:#35494f;--accent:#5cc4bd;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:760px;padding:24px 16px;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+input,textarea,button{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:6px;padding:9px 12px}
+input,textarea{width:100%;margin-bottom:10px}
+textarea{height:40vh;resize:vertical}
+button{cursor:pointer;margin-right:6px}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--paper)}
+#files{list-style:none;padding:0}
+#files li{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+#files span{flex:1 1 200px;overflow-wrap:anywhere}
+#drop{display:block;margin-top:20px;padding:18px;text-align:center;border:2px dashed var(--line);border-radius:6px;cursor:pointer}
+#drop.over,#drop:focus-within{border-color:var(--accent)}
+#file{position:absolute;opacity:0;width:1px;height:1px}
+#tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px}
+#tabs button{margin:0;max-width:11em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#tabs button[aria-current]{border-color:var(--accent);box-shadow:inset 0 -3px var(--accent)}
+#info{margin:0 0 10px;font-size:14px;opacity:.75}
+#editor>button{margin-bottom:6px}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>云剪切板</h1>
+<div id="login">
+  <input id="name" placeholder="便签名">
+  <input id="pass" type="password" placeholder="密码（建议 12 位以上）">
+  <button class="main" id="open">打开</button>
+</div>
+<div id="editor" hidden>
+  <div id="tabs"></div>
+  <textarea id="text" placeholder="在这里粘贴内容，然后点保存"></textarea>
+  <p id="info"></p>
+  <button class="main" id="save">保存</button>
+  <button id="copy">复制本页</button>
+  <button id="down">下载 TXT</button>
+  <button id="link">复制链接</button>
+  <button id="drop-page">删除本页</button>
+  <button id="del">删除整个便签</button>
+  <button id="close">锁定</button>
+  <label id="drop">点这里选择文件，或把文件拖进来（单个最大 20 MB）<input id="file" type="file" multiple></label>
+  <ul id="files"></ul>
+</div>
+<p id="msg" role="status"></p>
+
+<script>
+// 改成你的 Worker 地址，末尾不要加 /
+const API = "https://clip-api.eumensides.workers.dev";
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = u => { let s = ""; u.forEach(c => s += String.fromCharCode(c)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const say = t => $("msg").textContent = t;
+let key, token, url;
+let pages = [""], cur = 0, dirty = false, stamp = 0;
+
+async function derive(name, pass) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveBits"]);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: enc.encode("clip:" + name), iterations: 600000 }, base, 512));
+  key = await crypto.subtle.importKey("raw", bits.slice(0, 32), "AES-GCM", false, ["encrypt", "decrypt"]);
+  token = b64(bits.slice(32));
+}
+
+const MARK = "\u0000clip2:";   // 带文件的便签用这个开头；旧的纯文字便签不受影响
+const MAX = 20 * 1024 * 1024;
+let files = [], chunk = 384 * 1024, busy = false;
+
+async function call(method, body, target = url) {
+  const res = await fetch(target, { method, body, headers: { Authorization: "Bearer " + token } });
+  if (res.status === 403) throw new Error("密码错误，或这个便签名已被占用");
+  if (res.status === 413) throw Object.assign(new Error("内容太长"), { tooBig: true });
+  if (!res.ok && res.status !== 404) throw new Error("服务器错误 " + res.status);
+  return res;
+}
+
+const partUrl = id => API + "/n/" + id;
+
+async function seal(bytes) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes));
+  const all = new Uint8Array(12 + cipher.length);
+  all.set(iv); all.set(cipher, 12);
+  return b64(all);
+}
+
+async function unseal(data) {
+  const raw = unb64(data);
+  return crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, key, raw.slice(12));
+}
+
+// 读取便签；不存在时返回 null。兼容以前的两种格式
+async function load() {
+  const res = await call("GET");
+  if (res.status === 404) return null;
+  const s = dec.decode(await unseal((await res.json()).data));
+  const n = s.startsWith(MARK) ? JSON.parse(s.slice(MARK.length)) : { text: s };
+  return { pages: n.pages || [n.text], files: n.files || [], updated: n.updated || 0 };
+}
+
+async function store(list, files_) {
+  const updated = Date.now();
+  await call("PUT", await seal(enc.encode(MARK + JSON.stringify({ pages: list, files: files_, updated }))));
+  files = files_;
+  render();
+  return updated;
+}
+
+// 只改文件列表：保留云端已有的文字，不顺带覆盖别的设备写的内容
+async function changeFiles(change) {
+  const now = await load();
+  const updated = await store(now ? now.pages : pages, change(now ? now.files : []));
+  if (!now) dirty = false;
+  if (!now || now.updated === stamp) stamp = updated;
+  info();
+}
+
+function info() {
+  const t = pages[cur];
+  $("info").textContent = [
+    `共 ${pages.length} 页`, `本页 ${t ? t.split("\n").length : 0} 行`, `${[...t].length} 字`,
+    dirty ? "有未保存的修改" : stamp ? "更新于 " + new Date(stamp).toLocaleString("zh-CN") : ""
+  ].filter(Boolean).join("，");
+}
+
+function show() {
+  $("text").value = pages[cur];
+  const tab = (label, fn) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  };
+  const tabs = pages.map((t, i) => {
+    const b = tab(t.trim().split("\n")[0].slice(0, 12) || "新便签", () => { cur = i; show(); });
+    if (i === cur) b.setAttribute("aria-current", "page");
+    return b;
+  });
+  $("tabs").replaceChildren(...tabs, tab("＋ 新建页", () => { cur = pages.push("") - 1; dirty = true; show(); }));
+  info();
+}
+
+async function removeParts(parts) {
+  for (const id of parts) await call("DELETE", undefined, partUrl(id));
+}
+
+// 把文件切块、逐块加密上传；服务器嫌大就把块减半重试
+async function upload(file) {
+  const parts = [];
+  try {
+    for (let pos = 0; pos < file.size; ) {
+      const bytes = await file.slice(pos, pos + chunk).arrayBuffer();
+      const id = "f-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join("");
+      try {
+        await call("PUT", await seal(bytes), partUrl(id));
+      } catch (e) {
+        if (e.tooBig && chunk > 16 * 1024) { chunk /= 2; continue; }
+        throw e;
+      }
+      parts.push(id);
+      pos += bytes.byteLength;
+      say(`正在上传 ${file.name}：${Math.round(pos / file.size * 100)}%`);
+    }
+  } catch (e) {
+    await removeParts(parts).catch(() => {});
+    throw e;
+  }
+  return { name: file.name, size: file.size, type: file.type, parts };
+}
+
+async function download(f) {
+  const blobs = [];
+  for (const [i, id] of f.parts.entries()) {
+    say(`正在下载 ${f.name}：${Math.round(i / f.parts.length * 100)}%`);
+    const res = await call("GET", undefined, partUrl(id));
+    if (res.status === 404) throw new Error("文件已被删除，请锁定后重新打开");
+    blobs.push(await unseal((await res.json()).data));
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(blobs, { type: f.type }));
+  a.download = f.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  say("已下载 " + f.name);
+}
+
+// 同一时间只做一件事，避免文件列表互相覆盖
+async function run(fn) {
+  if (busy) return say("请等当前操作完成");
+  busy = true;
+  try { await fn(); } catch (e) { say(e.message || "操作失败"); }
+  busy = false;
+}
+
+function render() {
+  $("files").replaceChildren(...files.map(f => {
+    const li = document.createElement("li"), name = document.createElement("span");
+    name.textContent = `${f.name}（${f.size < 1048576 ? Math.ceil(f.size / 1024) + " KB" : (f.size / 1048576).toFixed(1) + " MB"}）`;
+    const get = document.createElement("button"), del = document.createElement("button");
+    get.textContent = "下载";
+    get.onclick = () => run(() => download(f));
+    del.textContent = "删除";
+    del.onclick = () => run(async () => {
+      if (!confirm(`删除 ${f.name}？`)) return;
+      await changeFiles(list => list.filter(x => x.parts[0] !== f.parts[0] || x.name !== f.name));
+      await removeParts(f.parts);
+      say("已删除 " + f.name);
+    });
+    li.append(name, get, del);
+    return li;
+  }));
+}
+
+async function addFiles(picked) {
+  for (const file of picked) {
+    if (file.size > MAX) throw new Error(`${file.name} 超过 20 MB`);
+    const added = await upload(file);
+    await changeFiles(list => [...list, added]);
+    say("已上传 " + file.name);
+  }
+}
+
+$("file").onchange = () => { const picked = [...$("file").files]; $("file").value = ""; run(() => addFiles(picked)); };
+$("drop").ondragover = e => { e.preventDefault(); $("drop").classList.add("over"); };
+$("drop").ondragleave = () => $("drop").classList.remove("over");
+$("drop").ondrop = e => { e.preventDefault(); $("drop").classList.remove("over"); const picked = [...e.dataTransfer.files]; run(() => addFiles(picked)); };
+addEventListener("beforeunload", e => { if (busy || dirty) e.preventDefault(); });
+addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !$("editor").hidden) { e.preventDefault(); $("save").click(); }
+});
+$("text").oninput = () => { pages[cur] = $("text").value; dirty = true; info(); };
+
+// 出错时显示原因；处理期间禁用按钮，避免重复点击
+function on(id, fn) {
+  $(id).onclick = async () => {
+    $(id).disabled = true;
+    await run(fn);
+    $(id).disabled = false;
+  };
+}
+
+on("open", async () => {
+  const name = $("name").value.trim(), pass = $("pass").value;
+  if (!name || !pass) return say("请填写便签名和密码");
+  say("正在打开…");
+  await derive(name, pass);
+  url = API + "/n/" + encodeURIComponent(name);
+  const note = await load();
+  files = note ? note.files : [];
+  render();
+  pages = note ? note.pages : [""];
+  stamp = note ? note.updated : 0;
+  cur = 0; dirty = false;
+  show();
+  location.hash = encodeURIComponent(name);
+  $("login").hidden = true;
+  $("editor").hidden = false;
+  say(!note ? "新便签，保存后创建" : "已打开");
+});
+
+on("save", async () => {
+  const now = await load();
+  if (now && now.updated !== stamp && !confirm("这个便签在别处改过了。仍要用当前内容覆盖吗？")) return say("未保存。请先复制你的修改，再锁定后重新打开");
+  const sent = [...pages];
+  stamp = await store(sent, now ? now.files : []);
+  dirty = JSON.stringify(sent) !== JSON.stringify(pages);
+  show();
+  say("已保存 " + new Date().toLocaleTimeString("zh-CN"));
+});
+
+on("link", async () => { await navigator.clipboard.writeText(location.href); say("链接已复制，对方还需要密码才能打开"); });
+
+on("down", async () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([pages[cur]], { type: "text/plain;charset=utf-8" }));
+  a.download = $("name").value.trim() + "-" + (cur + 1) + ".txt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+});
+
+on("drop-page", async () => {
+  if (pages.length === 1) return say("只剩一页了，可以直接清空内容");
+  if (!confirm("删除当前这一页？保存后生效")) return;
+  pages.splice(cur, 1);
+  cur = Math.max(0, cur - 1);
+  dirty = true;
+  show();
+});
+
+on("copy", async () => { await navigator.clipboard.writeText($("text").value); say("已复制"); });
+
+let armed = false;
+on("del", async () => {
+  if (!armed) { armed = true; setTimeout(() => armed = false, 4000); return say("再点一次确认删除"); }
+  armed = false;
+  const now = await load();
+  for (const f of now ? now.files : []) await removeParts(f.parts);
+  await call("DELETE");
+  files = [];
+  render();
+  pages = [""]; cur = 0; dirty = false; stamp = 0;
+  show();
+  say("已删除");
+});
+
+$("close").onclick = () => location.reload();
+$("pass").onkeydown = e => { if (e.key === "Enter") $("open").click(); };
+try { $("name").value = decodeURIComponent(location.hash.slice(1)); } catch {}
+</script>
+</body>
+</html>
